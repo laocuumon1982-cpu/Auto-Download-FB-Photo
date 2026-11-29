@@ -1,3 +1,5 @@
 playwright>=1.40
 customtkinter>=5.2
 pillow>=10.0
+yt-dlp>=2025.1.1
+imageio-ffmpeg>=0.5

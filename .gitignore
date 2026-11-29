@@ -8,3 +8,6 @@ browsers/
 *.spec
 *.part
 *.new
+.cookies_tmp.txt
+config.json
+debug/

@@ -9,7 +9,7 @@ call .venv\Scripts\activate.bat
 python -m pip install -q --upgrade pip
 pip install -q -r requirements.txt pyinstaller
 if errorlevel 1 goto err
-pyinstaller --noconfirm --clean --onefile --windowed --name "Auto-Download-FB-Photo" --icon "assets\icon.ico" --add-data "assets;assets" --collect-data customtkinter --collect-all playwright auto_download_fb_photo.py
+pyinstaller --noconfirm --clean --onefile --windowed --name "Auto-Download-FB-Photo" --icon "assets\icon.ico" --add-data "assets;assets" --collect-data customtkinter --collect-all playwright --collect-all yt_dlp --collect-all imageio_ffmpeg auto_download_fb_photo.py
 if errorlevel 1 goto err
 if not exist Portable mkdir Portable
 copy /Y "dist\Auto-Download-FB-Photo.exe" "Portable\" >nul

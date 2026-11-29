@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Auto Download - FB Photo v3.2
-- Tab "Link": dán link bài viết / album / ảnh -> tải toàn bộ ảnh.
+Auto Download - FB Photo v4.0
+- Tab "Link": dán link bài viết / album / ảnh / video / reel -> tải toàn bộ ảnh hoặc video.
+- Tab "Video & Reels": dán link trang -> quét tab Video + Reels -> tick chọn -> tải video (yt-dlp + ffmpeg).
 - Tab "Album của trang": dán link trang/hồ sơ -> lấy danh sách album -> tick chọn -> tải nguyên album.
 - Chế độ chạy ẩn: khi tải không hiện cửa sổ trình duyệt (chỉ hiện khi đăng nhập).
 - Nút Cập nhật: kiểm tra GitHub Releases, tải bản mới và tự thay thế.
@@ -21,7 +22,7 @@ import urllib.request
 from urllib.parse import urlparse, parse_qs
 
 APP_NAME = "Auto Download - FB Photo"
-APP_VERSION = "3.2"
+APP_VERSION = "4.0"
 GITHUB_REPO = "laocuumon1982-cpu/Auto-Download-FB-Photo"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 EXE_ASSET = "Auto-Download-FB-Photo.exe"
@@ -45,6 +46,27 @@ os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", BROWSERS_DIR)
 DEFAULT_OUT = os.path.join(os.path.expanduser("~"), "Downloads", "Facebook_Photos")
 ICON_PNG = os.path.join(RES_DIR, "assets", "icon_256.png")
 ICON_ICO = os.path.join(RES_DIR, "assets", "icon.ico")
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+COOKIE_TMP = os.path.join(DATA_DIR, ".cookies_tmp.txt")
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov")
+
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(**kw):
+    cfg = load_config()
+    cfg.update(kw)
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -63,6 +85,23 @@ try:
     from playwright.sync_api import sync_playwright
 except ImportError:
     sync_playwright = None
+
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
+
+
+def find_ffmpeg():
+    """ffmpeg đi kèm (imageio-ffmpeg) -> ffmpeg trên máy -> None."""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.exists(exe):
+            return exe
+    except Exception:
+        pass
+    return shutil.which("ffmpeg")
 
 NEXT_LABELS = ["Next photo", "Ảnh tiếp theo"]
 MAX_RECOVER = 5
@@ -143,6 +182,31 @@ ALBUMS_JS = r"""
 """
 
 
+# Link video / reel trên tab Video, Reels của trang
+VIDEOS_JS = r"""
+() => {
+  const root = document.querySelector('[role="main"]') || document;
+  const out = [];
+  for (const a of root.querySelectorAll('a[href]')) {
+    const h = a.href;
+    const m = h.match(/\/reels?\/(\d{6,})/) || h.match(/\/videos\/(?:[^\/?#]+\/)?(\d{6,})/) || h.match(/\/watch\/?\?(?:.*&)?v=(\d{6,})/);
+    if (!m) continue;
+    if (a.closest('[aria-label="Thông báo"], [aria-label="Notifications"]')) continue;
+    const kind = /\/reels?\//.test(h) ? 'reel' : 'video';
+    const text = (a.innerText || '').trim();
+    const label = (a.getAttribute('aria-label') || '').trim();
+    const img = a.querySelector('img[alt]');
+    out.push({id: m[1], kind: kind, text: text, label: label, alt: img ? img.alt.trim() : ''});
+  }
+  return out;
+}
+"""
+
+# Link video trực tiếp có trong HTML trang video (dự phòng khi yt-dlp lỗi)
+VIDEO_SRC_KEYS = ("browser_native_hd_url", "playable_url_quality_hd", "hd_src",
+                  "browser_native_sd_url", "playable_url", "sd_src")
+
+
 # ---------------------------------------------------------------- helpers
 def get_fbid(url):
     for pat in (r"[?&]fbid=(\d+)", r"/photos/[^/?#]+/(\d+)", r"/photo/(\d+)"):
@@ -220,6 +284,113 @@ def page_name(page_url):
         return "id_" + parse_qs(p.query).get("id", ["page"])[0]
     parts = [x for x in p.path.split("/") if x]
     return parts[0] if parts else "page"
+
+
+def video_id(url):
+    for pat in (r"/reels?/(\d{6,})", r"/videos/(?:[^/?#]+/)?(\d{6,})", r"[?&]v=(\d{6,})",
+                r"/watch/(\d{6,})"):
+        m = re.search(pat, url)
+        if m:
+            return m.group(1)
+    return None
+
+
+def is_video_url(url):
+    u = url.lower()
+    if "fb.watch/" in u or "/share/v/" in u or "/share/r/" in u:
+        return True
+    return video_id(url) is not None and not is_photo_url(url)
+
+
+def page_tab_url(page_url, tab):
+    """tab: 'videos' | 'reels' -> link tab Video / Reels của trang."""
+    p = urlparse(page_url.strip())
+    if p.path.rstrip("/").endswith("profile.php"):
+        pid = parse_qs(p.query).get("id", [""])[0]
+        sk = "videos" if tab == "videos" else "reels_tab"
+        return f"https://www.facebook.com/profile.php?id={pid}&sk={sk}"
+    parts = [x for x in p.path.split("/") if x]
+    name = parts[0] if parts else ""
+    return f"https://www.facebook.com/{name}/{tab}"
+
+
+def video_watch_url(vid, kind):
+    return f"https://www.facebook.com/reel/{vid}" if kind == "reel" else f"https://www.facebook.com/watch/?v={vid}"
+
+
+DUR_RE = re.compile(r"^\d{1,2}(:\d{2}){1,2}$")
+
+
+def dedupe_videos(raw):
+    """Gộp theo id, chọn tiêu đề dài nhất, tách thời lượng."""
+    order, data = [], {}
+    for it in raw:
+        vid = it.get("id")
+        if not vid:
+            continue
+        d = data.get(vid)
+        if d is None:
+            d = data[vid] = {"id": vid, "kind": it.get("kind", "video"), "title": "", "dur": ""}
+            order.append(vid)
+        for t in (it.get("label"), it.get("alt"), *(it.get("text") or "").split("\n")):
+            t = (t or "").strip()
+            if not t:
+                continue
+            if DUR_RE.match(t):
+                d["dur"] = d["dur"] or t
+            elif len(t) > len(d["title"]) and not re.fullmatch(r"[\d.,]+\s*[KMkm]?( lượt xem| views)?", t):
+                d["title"] = t
+    out = []
+    for vid in order:
+        d = data[vid]
+        d["title"] = re.sub(r"\s+", " ", d["title"])[:120] or f"{'Reel' if d['kind'] == 'reel' else 'Video'} {vid}"
+        out.append(d)
+    return out
+
+
+def find_existing_video(folder, vid):
+    if not vid or not os.path.isdir(folder):
+        return None
+    for n in os.listdir(folder):
+        if f"_{vid}" in n and n.lower().endswith(VIDEO_EXTS):
+            return os.path.join(folder, n)
+    return None
+
+
+def write_cookie_file(cookies, path):
+    """Xuất cookie Playwright sang định dạng Netscape cho yt-dlp."""
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in cookies:
+        d = c.get("domain", "")
+        if "facebook" not in d and "fbcdn" not in d:
+            continue
+        exp = c.get("expires") or 0
+        exp = int(exp) if exp and exp > 0 else 0
+        lines.append("\t".join([d, "TRUE" if d.startswith(".") else "FALSE", c.get("path") or "/",
+                                "TRUE" if c.get("secure") else "FALSE", str(exp), c["name"], c["value"]]))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
+def stream_download(url, dest, headers=None, progress=None, stop=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    tmp = dest + ".part"
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            if stop is not None and stop.is_set():
+                raise RuntimeError("Đã dừng")
+            chunk = r.read(512 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    os.replace(tmp, dest)
+    return dest
 
 
 def safe_name(s):
@@ -564,6 +735,183 @@ class Worker:
         self.log(f"Tìm thấy {len(albums)} album.")
         self.q.put(("albums", {"page": page_url, "items": albums}))
 
+    # ---- lấy danh sách video / reels của trang
+    def scan_video_tab(self, url, max_n):
+        page = self.page
+        page.goto(url, wait_until="domcontentloaded")
+        page.wait_for_timeout(4000)
+        if self.check_login_wall(page):
+            return []
+        items, stable, last = [], 0, -1
+        while stable < 4 and not self.stop.is_set():
+            items = dedupe_videos(page.evaluate(VIDEOS_JS))
+            n = len(items)
+            stable = stable + 1 if n == last else 0
+            last = n
+            self.status(f"Đã thấy {n} video...")
+            if n >= max_n:
+                break
+            page.mouse.wheel(0, 3000)
+            page.wait_for_timeout(1600)
+        return items[:max_n]
+
+    def list_videos(self, page_url, tabs, max_n):
+        self.status("Đang lấy danh sách video...")
+        found = []
+        with sync_playwright() as p:
+            self.start_browser(p)
+            try:
+                seen = set()
+                for tab in tabs:
+                    if self.stop.is_set():
+                        break
+                    url = page_tab_url(page_url, tab)
+                    self.log(f"\nĐang quét {'Reels' if tab == 'reels' else 'Video'}: {url}")
+                    try:
+                        items = self.scan_video_tab(url, max_n)
+                    except Exception as e:
+                        self.log(f"  lỗi quét: {str(e).splitlines()[0][:150]}")
+                        items = []
+                    if tab == "reels":
+                        for it in items:
+                            it["kind"] = "reel"
+                    new = [it for it in items if it["id"] not in seen]
+                    seen.update(it["id"] for it in new)
+                    self.log(f"  -> {len(new)} {'reel' if tab == 'reels' else 'video'}")
+                    if not new:
+                        self.save_debug(self.page, f"khong_thay_{tab}")
+                    found += new
+            finally:
+                self.close_browser()
+        self.log(f"Tổng cộng {len(found)} video/reel.")
+        self.q.put(("videos", {"page": page_url, "items": found}))
+
+    # ---- tải video
+    def ytdlp_download(self, url, folder, label):
+        os.makedirs(folder, exist_ok=True)
+        ff = find_ffmpeg()
+        state = {"t": 0, "file": None}
+
+        def hook(d):
+            if self.stop.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Đã dừng")
+            if d.get("status") == "downloading" and time.time() - state["t"] > 0.5:
+                state["t"] = time.time()
+                tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                got = d.get("downloaded_bytes") or 0
+                pct = f"{got * 100 / tot:.0f}%" if tot else f"{got / 1048576:.1f} MB"
+                self.status(f"{label}: {pct}")
+            elif d.get("status") == "finished":
+                state["file"] = d.get("filename")
+
+        class Quiet:
+            def debug(_, m): pass
+            def info(_, m): pass
+            def warning(_, m): pass
+            def error(_, m): self.log("  yt-dlp: " + str(m).replace("ERROR: ", "")[:200])
+
+        opts = {
+            "outtmpl": os.path.join(folder, "%(upload_date>%Y-%m-%d|0000-00-00)s_%(id)s_%(title).60B.%(ext)s"),
+            "format": "bv*+ba/b" if ff else "b",
+            "merge_output_format": "mp4",
+            "cookiefile": write_cookie_file(self.ctx.cookies(), COOKIE_TMP),
+            "quiet": True, "no_warnings": True, "noprogress": True,
+            "logger": Quiet(), "progress_hooks": [hook],
+            "retries": 5, "fragment_retries": 5, "windowsfilenames": True,
+            "noplaylist": True, "overwrites": False,
+        }
+        if ff:
+            opts["ffmpeg_location"] = ff
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info and info.get("_type") == "playlist":
+                info = (info.get("entries") or [None])[0] or info
+            path = info.get("filepath") or (info.get("requested_downloads") or [{}])[0].get("filepath") \
+                if info else None
+            return path or state["file"]
+
+    def fallback_download(self, url, folder, vid, label):
+        """Dự phòng: mở trang video bằng trình duyệt, lấy link mp4 trong HTML."""
+        self.ensure_page()
+        page = self.page
+        page.goto(url, wait_until="domcontentloaded")
+        page.wait_for_timeout(5000)
+        if self.check_login_wall(page):
+            return None
+        html = page.content()
+        src = None
+        for key in VIDEO_SRC_KEYS:
+            m = re.search(r'"%s"\s*:\s*"(https:[^"]+)"' % key, html)
+            if m:
+                src = json.loads('"%s"' % m.group(1)).replace("&amp;", "&")
+                break
+        if not src:
+            self.save_debug(page, "khong_thay_video")
+            return None
+        vid = vid or video_id(page.url) or time.strftime("%H%M%S")
+        os.makedirs(folder, exist_ok=True)
+        dest = os.path.join(folder, f"0000-00-00_{vid}_video.mp4")
+
+        def prog(done, total):
+            self.status(f"{label}: {done * 100 // total}%" if total else f"{label}: {done / 1048576:.1f} MB")
+        stream_download(src, dest, {"User-Agent": REAL_UA, "Referer": "https://www.facebook.com/"}, prog, self.stop)
+        return dest
+
+    def download_video(self, url, folder, label="Video"):
+        vid = video_id(url)
+        old = find_existing_video(folder, vid)
+        if old:
+            self.log(f"  {label}: đã có -> bỏ qua ({os.path.basename(old)})")
+            return True
+        err = None
+        if yt_dlp is not None:
+            for attempt in range(2):
+                if self.stop.is_set():
+                    return False
+                try:
+                    path = self.ytdlp_download(url, folder, label)
+                    if path:
+                        self.log(f"  {label}: ✓ {os.path.basename(path)}")
+                        self.q.put(("saved", 1))
+                        return True
+                except Exception as e:
+                    if self.stop.is_set():
+                        return False
+                    err = str(e).splitlines()[0][:150]
+        else:
+            err = "chưa cài yt-dlp"
+        self.log(f"  {label}: yt-dlp không tải được ({err}) -> thử cách dự phòng...")
+        try:
+            path = self.fallback_download(url, folder, vid, label)
+            if path:
+                self.log(f"  {label}: ✓ {os.path.basename(path)} (bản dự phòng, có thể không phải chất lượng cao nhất)")
+                self.q.put(("saved", 1))
+                return True
+        except Exception as e:
+            if is_closed_error(e):
+                raise
+            self.log(f"  lỗi dự phòng: {str(e).splitlines()[0][:150]}")
+        self.log(f"  {label}: ✗ không tải được {url}")
+        return False
+
+    def download_video_list(self, items):
+        total = len(items)
+        self.q.put(("total", total))
+        ok = 0
+        for i, it in enumerate(items, 1):
+            if self.stop.is_set():
+                break
+            label = f"Video {i}/{total}"
+            if it.get("title"):
+                self.log(f"  [{i}/{total}] {it['title'][:80]}")
+            try:
+                if self.download_video(it["url"], it["folder"], label):
+                    ok += 1
+            except Exception as e:
+                self.log(f"  lỗi {label}: {e.__class__.__name__}")
+            self.q.put(("progress", i))
+        return total, ok
+
     # ---- duyệt ảnh
     def find_first_photo(self, page, url):
         if is_photo_url(url):
@@ -797,6 +1145,18 @@ class Worker:
                         folder = os.path.join(out_dir, safe_name(folder_key(url, url)))
                     self.q.put(("folder", folder))
 
+                    if job.get("kind") == "videos" or is_video_url(url):
+                        items = job.get("items") or [{"url": url, "folder": os.path.join(out_dir, "Video_le")}]
+                        for it in items:
+                            it["folder"] = os.path.join(out_dir, it["folder"]) if not os.path.isabs(it["folder"]) \
+                                else it["folder"]
+                        self.q.put(("folder", items[0]["folder"]))
+                        self.log(f"Lưu vào: {items[0]['folder']}")
+                        self.status("Đang tải video...")
+                        total, ok = self.download_video_list(items)
+                        self.log(f"Xong: {ok}/{total} video đã lưu.")
+                        continue
+
                     if is_grid_url(url):
                         self.log(f"Lưu vào: {folder}")
                         total, ok = self.download_grid(url, max_n, folder)
@@ -813,7 +1173,12 @@ class Worker:
                         except Exception as e:
                             self.log(f"  lỗi mở link, thử lại ({attempt + 1}/3): {e.__class__.__name__}")
                     if not first:
-                        self.log("Không tìm thấy ảnh nào. Kiểm tra đã đăng nhập chưa, hoặc bài không có ảnh.")
+                        self.log("Không thấy ảnh -> thử tải video trong bài viết...")
+                        vfolder = os.path.join(out_dir, "Video_le")
+                        if self.download_video(url, vfolder, "Video"):
+                            self.q.put(("folder", vfolder))
+                        else:
+                            self.log("Không tìm thấy ảnh/video nào. Kiểm tra đã đăng nhập chưa.")
                         continue
                     if not job.get("folder"):
                         folder = os.path.join(out_dir, safe_name(folder_key(first, url)))
@@ -824,6 +1189,10 @@ class Worker:
                     self.log(f"Xong: {ok}/{count} ảnh đã lưu.")
             finally:
                 self.close_browser()
+                try:
+                    os.remove(COOKIE_TMP)
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------- GUI
@@ -848,7 +1217,7 @@ class App(ctk.CTk if ctk else tk.Tk):
         super().__init__()
         ctk.set_appearance_mode("dark")
         self.title(APP_NAME)
-        self.geometry("980x800")
+        self.geometry("1020x900")
         self.minsize(800, 680)
         self.configure(fg_color=COL["bg"])
         self.set_icon()
@@ -860,6 +1229,8 @@ class App(ctk.CTk if ctk else tk.Tk):
         self.last_folder = None
         self.album_vars = []      # [(BooleanVar, job)]
         self.album_page = ""
+        self.video_vars = []      # [(BooleanVar, item)]
+        self.cfg = load_config()
         self.latest = None
         self.updating = False
         self.is_busy = False
@@ -881,6 +1252,8 @@ class App(ctk.CTk if ctk else tk.Tk):
         self.refresh_login_badge()
         if sync_playwright is None:
             self.write("⚠ Chưa cài Playwright: pip install playwright")
+        if yt_dlp is None:
+            self.write("⚠ Chưa cài yt-dlp: pip install yt-dlp imageio-ffmpeg")
         self.write(f"{APP_NAME} v{APP_VERSION} sẵn sàng.")
         self.after(100, self.poll)
         self.after(1500, lambda: self.check_update(silent=True))
@@ -913,7 +1286,7 @@ class App(ctk.CTk if ctk else tk.Tk):
         tbox = ctk.CTkFrame(h, fg_color="transparent")
         tbox.pack(side="left")
         ctk.CTkLabel(tbox, text=APP_NAME, font=self.font_title, text_color=COL["text"]).pack(anchor="w")
-        ctk.CTkLabel(tbox, text="Tải toàn bộ ảnh từ bài viết & album Facebook",
+        ctk.CTkLabel(tbox, text="Tải toàn bộ ảnh & video từ bài viết, album, trang Facebook",
                      font=self.font_s, text_color=COL["muted"]).pack(anchor="w")
 
         right = ctk.CTkFrame(h, fg_color="transparent")
@@ -940,13 +1313,15 @@ class App(ctk.CTk if ctk else tk.Tk):
         self.tabs.pack(fill="x", padx=20, pady=6)
         self.TAB_LINK = "  🔗  Link bài viết / album  "
         self.TAB_ALBUM = "  🗂  Album của trang  "
+        self.TAB_VIDEO = "  🎬  Video & Reels của trang  "
         t1 = self.tabs.add(self.TAB_LINK)
         t2 = self.tabs.add(self.TAB_ALBUM)
+        t3 = self.tabs.add(self.TAB_VIDEO)
 
         # --- tab 1: danh sách link
         top = ctk.CTkFrame(t1, fg_color="transparent")
         top.pack(fill="x", padx=6, pady=(2, 4))
-        ctk.CTkLabel(top, text="Mỗi dòng 1 link: bài viết, album (media/set/?set=a.…), tab Ảnh của trang hoặc link ảnh.",
+        ctk.CTkLabel(top, text="Mỗi dòng 1 link: bài viết, album, tab Ảnh của trang, link ảnh, link video hoặc reel.",
                      font=self.font_s, text_color=COL["muted"]).pack(side="left")
         self.small_btn(top, "Xóa", lambda: self.links.delete("1.0", "end"), 60).pack(side="right")
         self.small_btn(top, "Dán", self.paste, 60).pack(side="right", padx=6)
@@ -979,13 +1354,44 @@ class App(ctk.CTk if ctk else tk.Tk):
                                                  border_width=1, border_color=COL["border"])
         self.album_list.pack(fill="both", expand=True, padx=6, pady=6)
 
+        # --- tab 3: video & reels của trang
+        row = ctk.CTkFrame(t3, fg_color="transparent")
+        row.pack(fill="x", padx=6, pady=(2, 6))
+        self.video_page = tk.StringVar(value=self.cfg.get("video_page", ""))
+        ctk.CTkEntry(row, textvariable=self.video_page, height=34, corner_radius=8, font=self.font_b,
+                     fg_color=COL["bg"], border_color=COL["border"],
+                     placeholder_text="Link trang / hồ sơ, vd: https://www.facebook.com/profile.php?id=61593271552404"
+                     ).pack(side="left", fill="x", expand=True)
+        self.want_video = tk.BooleanVar(value=True)
+        self.want_reels = tk.BooleanVar(value=True)
+        for txt, var in (("Video", self.want_video), ("Reels", self.want_reels)):
+            ctk.CTkCheckBox(row, text=txt, variable=var, font=self.font_b, width=70, checkbox_width=20,
+                            checkbox_height=20, fg_color=COL["accent"], hover_color=COL["accent_h"]
+                            ).pack(side="left", padx=(10, 0))
+        self.b_videos = ctk.CTkButton(row, text="🔍  Lấy danh sách video", width=190, height=34, corner_radius=8,
+                                      font=self.font_b, fg_color=COL["accent"], hover_color=COL["accent_h"],
+                                      command=self.do_list_videos)
+        self.b_videos.pack(side="left", padx=(8, 0))
+
+        bar = ctk.CTkFrame(t3, fg_color="transparent")
+        bar.pack(fill="x", padx=6)
+        self.video_info = ctk.CTkLabel(bar, text="Chưa có danh sách video.", font=self.font_s,
+                                       text_color=COL["muted"])
+        self.video_info.pack(side="left")
+        self.small_btn(bar, "Bỏ chọn", lambda: self.set_all_videos(False), 80).pack(side="right")
+        self.small_btn(bar, "Chọn tất cả", lambda: self.set_all_videos(True), 90).pack(side="right", padx=6)
+
+        self.video_list = ctk.CTkScrollableFrame(t3, corner_radius=10, fg_color=COL["bg"],
+                                                 border_width=1, border_color=COL["border"])
+        self.video_list.pack(fill="both", expand=True, padx=6, pady=6)
+
     def build_options(self):
         c = self.card(self)
         c.pack(fill="x", padx=20, pady=6)
         row = ctk.CTkFrame(c, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=(12, 6))
         ctk.CTkLabel(row, text="Lưu vào", font=self.font_b, text_color=COL["muted"]).pack(side="left")
-        self.out = tk.StringVar(value=DEFAULT_OUT)
+        self.out = tk.StringVar(value=self.cfg.get("out_dir") or DEFAULT_OUT)
         ctk.CTkEntry(row, textvariable=self.out, height=34, corner_radius=8, font=self.font_b,
                      fg_color=COL["bg"], border_color=COL["border"]).pack(side="left", fill="x", expand=True, padx=10)
         ctk.CTkButton(row, text="Chọn…", width=70, height=34, corner_radius=8, font=self.font_b,
@@ -999,7 +1405,7 @@ class App(ctk.CTk if ctk else tk.Tk):
         self.maxn = tk.StringVar(value="5000")
         ctk.CTkEntry(row2, textvariable=self.maxn, width=70, height=30, corner_radius=8, font=self.font_b,
                      fg_color=COL["bg"], border_color=COL["border"], justify="center").pack(side="right")
-        ctk.CTkLabel(row2, text="Tối đa ảnh / mục", font=self.font_b,
+        ctk.CTkLabel(row2, text="Tối đa ảnh / video mỗi mục", font=self.font_b,
                      text_color=COL["muted"]).pack(side="right", padx=6)
 
     def build_actions(self):
@@ -1029,7 +1435,7 @@ class App(ctk.CTk if ctk else tk.Tk):
         s.pack(fill="x", padx=20, pady=4)
         s.grid_columnconfigure((0, 1, 2), weight=1, uniform="s")
         t1, self.v_link = self.stat_tile(s, "Mục", "0 / 0")
-        t2, self.v_saved = self.stat_tile(s, "Ảnh đã tải", "0")
+        t2, self.v_saved = self.stat_tile(s, "Ảnh / video đã tải", "0")
         t3, self.v_status = self.stat_tile(s, "Trạng thái", "Sẵn sàng")
         self.v_status.configure(font=ctk.CTkFont(size=16, weight="bold"))
         for i, t in enumerate((t1, t2, t3)):
@@ -1082,6 +1488,33 @@ class App(ctk.CTk if ctk else tk.Tk):
         for var, _ in self.album_vars:
             var.set(v)
 
+    # ---------- video list
+    def fill_videos(self, page_url, items):
+        for w in self.video_list.winfo_children():
+            w.destroy()
+        self.video_vars = []
+        pname = safe_name(page_name(page_url))
+        nv = sum(1 for it in items if it["kind"] != "reel")
+        nr = len(items) - nv
+        for it in items:
+            var = tk.BooleanVar(value=True)
+            r = ctk.CTkFrame(self.video_list, fg_color="transparent")
+            r.pack(fill="x", padx=4, pady=1)
+            icon = "🎞" if it["kind"] == "reel" else "🎬"
+            ctk.CTkCheckBox(r, text=f"{icon}  {it['title'][:90]}", variable=var, font=self.font_b,
+                            checkbox_width=20, checkbox_height=20,
+                            fg_color=COL["accent"], hover_color=COL["accent_h"]).pack(side="left")
+            if it.get("dur"):
+                ctk.CTkLabel(r, text=it["dur"], font=self.font_s, text_color=COL["muted"]).pack(side="right", padx=6)
+            sub = "Reels" if it["kind"] == "reel" else "Videos"
+            self.video_vars.append((var, {"url": video_watch_url(it["id"], it["kind"]), "title": it["title"],
+                                          "folder": os.path.join(pname, sub)}))
+        self.video_info.configure(text=f"{pname}: {nv} video, {nr} reel — tick những video muốn tải.")
+
+    def set_all_videos(self, v):
+        for var, _ in self.video_vars:
+            var.set(v)
+
     # ---------- tiện ích
     def refresh_login_badge(self):
         if os.path.exists(LOGIN_MARK):
@@ -1115,7 +1548,7 @@ class App(ctk.CTk if ctk else tk.Tk):
     def busy(self, on):
         self.is_busy = on
         st = "disabled" if on else "normal"
-        for b in (self.b_login, self.b_start, self.b_albums):
+        for b in (self.b_login, self.b_start, self.b_albums, self.b_videos):
             b.configure(state=st)
         self.b_stop.configure(state="normal" if on else "disabled")
         if on:
@@ -1171,7 +1604,35 @@ class App(ctk.CTk if ctk else tk.Tk):
             return
         self.launch("list_albums", url, headless=self.headless.get())
 
+    def do_list_videos(self):
+        url = self.video_page.get().strip()
+        if not url.startswith("http"):
+            messagebox.showwarning("Thiếu link", "Hãy nhập link trang hoặc hồ sơ Facebook.")
+            return
+        tabs = [t for t, v in (("videos", self.want_video), ("reels", self.want_reels)) if v.get()]
+        if not tabs:
+            messagebox.showwarning("Chưa chọn", "Hãy tick Video và/hoặc Reels.")
+            return
+        if not self.need_login_ok():
+            return
+        save_config(video_page=url)
+        try:
+            max_n = max(1, int(self.maxn.get()))
+        except ValueError:
+            max_n = 5000
+        self.launch("list_videos", url, tabs, max_n, headless=self.headless.get())
+
     def collect_jobs(self):
+        if self.tabs.get() == self.TAB_VIDEO:
+            items = [dict(it) for var, it in self.video_vars if var.get()]
+            if not items:
+                messagebox.showwarning("Chưa chọn video", "Hãy lấy danh sách video và tick ít nhất 1 video.")
+                return []
+            if yt_dlp is None:
+                self.write("⚠ Chưa cài yt-dlp (pip install yt-dlp) -> chỉ dùng được cách tải dự phòng.")
+            name = safe_name(page_name(self.video_page.get()))
+            return [{"url": self.video_page.get().strip(), "kind": "videos", "items": items,
+                     "name": f"{name} - {len(items)} video"}]
         if self.tabs.get() == self.TAB_ALBUM:
             jobs = [job for var, job in self.album_vars if var.get()]
             if not jobs:
@@ -1190,6 +1651,7 @@ class App(ctk.CTk if ctk else tk.Tk):
             max_n = max(1, int(self.maxn.get()))
         except ValueError:
             max_n = 5000
+        save_config(out_dir=self.out.get())
         self.saved_total = 0
         self.v_saved.configure(text="0")
         self.launch("run", jobs, self.out.get(), max_n, headless=self.headless.get())
@@ -1320,6 +1782,8 @@ class App(ctk.CTk if ctk else tk.Tk):
                     self.last_folder = val
                 elif kind == "albums":
                     self.fill_albums(val["page"], val["items"])
+                elif kind == "videos":
+                    self.fill_videos(val["page"], val["items"])
                 elif kind == "update_info":
                     self.on_update_info(*val)
                 elif kind == "update_progress":
@@ -1345,6 +1809,6 @@ class App(ctk.CTk if ctk else tk.Tk):
 if __name__ == "__main__":
     if ctk is None:
         r = tk.Tk(); r.withdraw()
-        messagebox.showerror(APP_NAME, "Thiếu thư viện customtkinter.\nChạy: pip install customtkinter pillow playwright")
+        messagebox.showerror(APP_NAME, "Thiếu thư viện customtkinter.\nChạy: pip install -r requirements.txt")
         sys.exit(1)
     App().mainloop()

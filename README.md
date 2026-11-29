@@ -2,7 +2,7 @@
 
 <img src="assets/icon_256.png" width="96" align="right">
 
-Tool có giao diện để tải **toàn bộ ảnh** (bản lớn nhất) từ bài viết, album hoặc trang Facebook về máy.
+Tool có giao diện để tải **toàn bộ ảnh** (bản lớn nhất) và **video / reels** (chất lượng cao nhất) từ bài viết, album hoặc trang Facebook về máy.
 
 ## Tải về (bản portable)
 
@@ -12,7 +12,8 @@ Bạn chỉ cần một file `.exe`, không phải cài gì thêm. Copy file đi
 
 ## Tính năng
 
-- **Link bài viết / album / ảnh**: dán nhiều link một lúc, mỗi link lưu vào một thư mục.
+- **Link bài viết / album / ảnh / video / reel**: dán nhiều link một lúc, mỗi link lưu vào một thư mục.
+- **Video & Reels của trang** (mới ở v4.0): dán link trang, bấm *Lấy danh sách video*, tick video muốn tải. Video lưu vào `<tên trang>/Videos`, reels vào `<tên trang>/Reels`. Tải lại thì bỏ qua video đã có.
 - **Album của trang**: dán link trang, bấm *Lấy danh sách album*, tick các album muốn tải. Có thể chọn *Tất cả ảnh của trang*.
 - **Chạy ẩn**: khi tải, tool không mở cửa sổ trình duyệt. Cửa sổ chỉ hiện lúc đăng nhập.
 - **Tự khôi phục**: trình duyệt bị đóng giữa chừng thì tool mở lại và tải tiếp. Chạy lại cùng một link thì bỏ qua ảnh đã có.

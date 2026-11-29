@@ -1,4 +1,4 @@
-AUTO DOWNLOAD - FB PHOTO v3.1 - HƯỚNG DẪN
+AUTO DOWNLOAD - FB PHOTO v4.0 - HƯỚNG DẪN
 
 === BẢN PORTABLE (.exe) ===
 Tải Auto-Download-FB-Photo.exe tại:
@@ -30,6 +30,14 @@ Tab "Album của trang" (tải nguyên thư mục ảnh):
    b. Bấm "Lấy danh sách album" -> hiện danh sách album.
    c. Tick các album muốn tải (hoặc "Chọn tất cả", hoặc "Tất cả ảnh của trang").
    Mỗi album lưu vào 1 thư mục riêng: <Lưu vào>/<tên trang>/<tên album>/
+
+Tab "Video & Reels của trang" (mới ở v4.0):
+   a. Dán link trang, vd https://www.facebook.com/profile.php?id=61593271552404
+   b. Tick "Video" và/hoặc "Reels", bấm "Lấy danh sách video".
+   c. Tick video muốn tải (mặc định chọn hết).
+   Video lưu vào <Lưu vào>/<tên trang>/Videos/, reels vào .../Reels/
+   Tên file: <ngày đăng>_<id video>_<tiêu đề>.mp4. Chạy lại sẽ bỏ qua video đã có.
+   Link video/reel lẻ thì dán vào tab "Link" (lưu vào <Lưu vào>/Video_le/).
 
 3. Bấm "▶ Bắt đầu tải". Với album, tool quét hết ảnh trước nên thanh tiến trình hiện % chính xác.
 4. "📁 Mở thư mục" mở thư mục vừa tải. Chạy lại cùng album sẽ bỏ qua ảnh đã có.

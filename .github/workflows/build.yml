@@ -36,6 +36,8 @@ jobs:
           --add-data "assets;assets"
           --collect-data customtkinter
           --collect-all playwright
+          --collect-all yt_dlp
+          --collect-all imageio_ffmpeg
           auto_download_fb_photo.py
 
       - name: Smoke test (import)
