@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Auto Download - FB Photo v4.0
+Auto Download - FB Photo v4.1
 - Tab "Link": dán link bài viết / album / ảnh / video / reel -> tải toàn bộ ảnh hoặc video.
 - Tab "Video & Reels": dán link trang -> quét tab Video + Reels -> tick chọn -> tải video (yt-dlp + ffmpeg).
 - Tab "Album của trang": dán link trang/hồ sơ -> lấy danh sách album -> tick chọn -> tải nguyên album.
@@ -22,7 +22,7 @@ import urllib.request
 from urllib.parse import urlparse, parse_qs
 
 APP_NAME = "Auto Download - FB Photo"
-APP_VERSION = "4.0"
+APP_VERSION = "4.1"
 GITHUB_REPO = "laocuumon1982-cpu/Auto-Download-FB-Photo"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 EXE_ASSET = "Auto-Download-FB-Photo.exe"
@@ -199,6 +199,26 @@ VIDEOS_JS = r"""
     out.push({id: m[1], kind: kind, text: text, label: label, alt: img ? img.alt.trim() : ''});
   }
   return out;
+}
+"""
+
+SCROLL_JS = r"""
+() => {
+  const root = document.querySelector('[role="main"]') || document;
+  const as = root.querySelectorAll('a[href*="/videos/"], a[href*="/reel/"], a[href*="/watch"]');
+  if (as.length) as[as.length - 1].scrollIntoView({block: 'center'});
+  const h = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+  window.scrollTo(0, h);
+  return h;
+}
+"""
+
+LOGIN_DIALOG_JS = r"""
+() => {
+  for (const d of document.querySelectorAll('[role="dialog"]')) {
+    if (d.querySelector('input[name="email"], input[name="pass"], input[type="password"]')) return true;
+  }
+  return false;
 }
 """
 
@@ -736,24 +756,53 @@ class Worker:
         self.q.put(("albums", {"page": page_url, "items": albums}))
 
     # ---- lấy danh sách video / reels của trang
+    def has_login(self):
+        try:
+            return any(c.get("name") == "c_user" for c in self.ctx.cookies("https://www.facebook.com"))
+        except Exception:
+            return False
+
+    def scroll_more(self, page):
+        """Cuộn xuống cuối: kéo link cuối vào tầm nhìn + cuộn trang + phím End."""
+        try:
+            page.evaluate(SCROLL_JS)
+        except Exception as e:
+            if is_closed_error(e):
+                raise
+        try:
+            page.mouse.move(640, 500)
+            page.mouse.wheel(0, 2500)
+            page.keyboard.press("End")
+        except Exception as e:
+            if is_closed_error(e):
+                raise
+
     def scan_video_tab(self, url, max_n):
         page = self.page
         page.goto(url, wait_until="domcontentloaded")
-        page.wait_for_timeout(4000)
+        page.wait_for_timeout(5000)
         if self.check_login_wall(page):
             return []
-        items, stable, last = [], 0, -1
-        while stable < 4 and not self.stop.is_set():
-            items = dedupe_videos(page.evaluate(VIDEOS_JS))
+        raw_all, stable, last, rounds = [], 0, -1, 0
+        while stable < 8 and not self.stop.is_set():
+            raw_all += page.evaluate(VIDEOS_JS)      # cộng dồn, kể cả video đã bị Facebook gỡ khỏi trang
+            items = dedupe_videos(raw_all)
+            raw_all = [{"id": it["id"], "kind": it["kind"], "text": it["dur"],
+                        "label": "" if it["title"].endswith(it["id"]) else it["title"]} for it in items]
             n = len(items)
             stable = stable + 1 if n == last else 0
             last = n
-            self.status(f"Đã thấy {n} video...")
+            rounds += 1
+            self.status(f"Đã thấy {n} video (lượt cuộn {rounds})...")
             if n >= max_n:
                 break
-            page.mouse.wheel(0, 3000)
-            page.wait_for_timeout(1600)
-        return items[:max_n]
+            if stable >= 2 and page.evaluate(LOGIN_DIALOG_JS):
+                self.log("  ⚠ Facebook hiện hộp đăng nhập và chặn cuộn -> phiên đăng nhập đã hết hạn.")
+                self.log("    Bấm 'Đăng nhập lại' rồi quét lại để lấy đủ video.")
+                break
+            self.scroll_more(page)
+            page.wait_for_timeout(2200 if stable < 3 else 3500)
+        return dedupe_videos(raw_all)[:max_n]
 
     def list_videos(self, page_url, tabs, max_n):
         self.status("Đang lấy danh sách video...")
@@ -761,6 +810,9 @@ class Worker:
         with sync_playwright() as p:
             self.start_browser(p)
             try:
+                if not self.has_login():
+                    self.log("⚠ Tool chưa có phiên đăng nhập Facebook -> Facebook chỉ cho xem khoảng 9 video.")
+                    self.log("  Bấm 'Đăng nhập Facebook' trước để lấy đủ danh sách.")
                 seen = set()
                 for tab in tabs:
                     if self.stop.is_set():

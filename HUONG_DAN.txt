@@ -1,4 +1,4 @@
-AUTO DOWNLOAD - FB PHOTO v4.0 - HƯỚNG DẪN
+AUTO DOWNLOAD - FB PHOTO v4.1 - HƯỚNG DẪN
 
 === BẢN PORTABLE (.exe) ===
 Tải Auto-Download-FB-Photo.exe tại:
@@ -43,6 +43,7 @@ Tab "Video & Reels của trang" (mới ở v4.0):
 4. "📁 Mở thư mục" mở thư mục vừa tải. Chạy lại cùng album sẽ bỏ qua ảnh đã có.
 
 MẸO
+- Quét video chỉ ra khoảng 9 cái? Phiên đăng nhập đã hết hạn -> bấm "Đăng nhập lại" rồi quét lại.
 - Album không nhận? Mở ảnh đầu tiên của album, copy link ảnh (có "set=a.") rồi dán vào.
 - Không bấm/đóng cửa sổ trình duyệt của tool khi đang chạy (nếu lỡ đóng, tool tự mở lại).
 - Chỉ tải được ảnh mà tài khoản của bạn xem được.
