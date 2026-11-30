@@ -22,7 +22,7 @@ import urllib.request
 from urllib.parse import urlparse, parse_qs
 
 APP_NAME = "Auto Download - FB Photo"
-APP_VERSION = "4.1"
+APP_VERSION = "4.2"
 GITHUB_REPO = "laocuumon1982-cpu/Auto-Download-FB-Photo"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 EXE_ASSET = "Auto-Download-FB-Photo.exe"
@@ -228,6 +228,67 @@ VIDEO_SRC_KEYS = ("browser_native_hd_url", "playable_url_quality_hd", "hd_src",
 
 
 # ---------------------------------------------------------------- helpers
+def _unesc(u):
+    try:
+        u = json.loads('"%s"' % u)
+    except Exception:
+        u = u.replace("\\/", "/")
+    return u.replace("&amp;", "&")
+
+
+def _near(text, pos, vid, span=60000):
+    """Đoạn văn bản quanh vị trí pos có nhắc tới id video không."""
+    return bool(vid) and vid in text[max(0, pos - span):pos + span]
+
+
+def find_video_sources(texts, vid=None):
+    """Tìm link video trong HTML + các phản hồi GraphQL của Facebook.
+    Trả về dict: {"single": url} (file có cả tiếng) hoặc {"video": url, "audio": url} (DASH tách tiếng)."""
+    best_single = None
+    for key in VIDEO_SRC_KEYS:                # 1) link 1 file có cả hình + tiếng
+        for text in texts:
+            for m in re.finditer(r'"%s"\s*:\s*"(https:[^"]+)"' % key, text):
+                u = _unesc(m.group(1))
+                if _near(text, m.start(), vid):
+                    return {"single": u}
+                best_single = best_single or u
+        if best_single and not vid:
+            return {"single": best_single}
+    vids, auds = [], []                       # 2) DASH: hình và tiếng tách riêng
+    for text in texts:
+        for m in re.finditer(r'\{[^{}]*?"base_url"\s*:\s*"(https:[^"]+)"[^{}]*\}', text):
+            obj = m.group(0)
+            mime = re.search(r'"mime_type"\s*:\s*"([^"]+)"', obj)
+            mime = mime.group(1) if mime else ""
+            num = lambda k: int((re.search(r'"%s"\s*:\s*(\d+)' % k, obj) or [0, 0])[1] or 0)
+            rec = (1 if _near(text, m.start(), vid) else 0, num("height") or num("width"),
+                   num("bandwidth"), _unesc(m.group(1)))
+            if mime.startswith("audio"):
+                auds.append(rec)
+            elif mime.startswith("video"):
+                vids.append(rec)
+    if vids:
+        v = max(vids)
+        same = [x for x in auds if x[0] == v[0]] or auds
+        a = max(same, key=lambda x: (x[2], x[1])) if same else None
+        if best_single and not v[0]:
+            return {"single": best_single}
+        return {"video": v[3], "audio": a[3] if a else None}
+    return {"single": best_single} if best_single else {}
+
+
+def video_url_variants(url):
+    """Các dạng link khác nhau của cùng 1 video (yt-dlp có lúc đọc được dạng này mà không đọc được dạng kia)."""
+    vid = video_id(url)
+    out = [url]
+    if vid:
+        for u in (f"https://www.facebook.com/reel/{vid}", f"https://www.facebook.com/watch/?v={vid}",
+                  f"https://m.facebook.com/watch/?v={vid}"):
+            if u not in out:
+                out.append(u)
+    return out
+
+
 def get_fbid(url):
     for pat in (r"[?&]fbid=(\d+)", r"/photos/[^/?#]+/(\d+)", r"/photo/(\d+)"):
         m = re.search(pat, url)
@@ -883,30 +944,81 @@ class Worker:
             return path or state["file"]
 
     def fallback_download(self, url, folder, vid, label):
-        """Dự phòng: mở trang video bằng trình duyệt, lấy link mp4 trong HTML."""
+        """Dự phòng: mở trang video bằng trình duyệt, gom HTML + dữ liệu Facebook tải thêm (GraphQL),
+        lấy link mp4 đúng id video. Facebook tách hình / tiếng (DASH) -> tải 2 phần rồi ghép bằng ffmpeg."""
         self.ensure_page()
         page = self.page
-        page.goto(url, wait_until="domcontentloaded")
-        page.wait_for_timeout(5000)
-        if self.check_login_wall(page):
-            return None
-        html = page.content()
-        src = None
-        for key in VIDEO_SRC_KEYS:
-            m = re.search(r'"%s"\s*:\s*"(https:[^"]+)"' % key, html)
-            if m:
-                src = json.loads('"%s"' % m.group(1)).replace("&amp;", "&")
-                break
-        if not src:
+        bodies = []
+
+        def on_resp(r):
+            try:
+                u = r.url
+                if ("graphql" in u or "/ajax/" in u or r.request.resource_type in ("document", "xhr", "fetch")) \
+                        and "fbcdn" not in u and len(bodies) < 400:
+                    t = r.text()
+                    if "base_url" in t or "playable_url" in t or "browser_native" in t or "hd_src" in t:
+                        bodies.append(t)
+            except Exception:
+                pass
+        page.on("response", on_resp)
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            src = {}
+            for _ in range(6):                      # chờ tối đa ~15 giây cho Facebook nạp dữ liệu video
+                page.wait_for_timeout(2500)
+                if self.check_login_wall(page):
+                    return None
+                vid = vid or video_id(page.url)
+                src = find_video_sources([page.content()] + bodies, vid)
+                if src.get("single") or src.get("video"):
+                    break
+                try:                                # bấm phát để Facebook tải luồng video
+                    page.evaluate("() => { const v = document.querySelector('video'); if (v) { v.muted = true; v.play(); } }")
+                except Exception:
+                    pass
+        finally:
+            try:
+                page.remove_listener("response", on_resp)
+            except Exception:
+                pass
+        if not (src.get("single") or src.get("video")):
             self.save_debug(page, "khong_thay_video")
             return None
         vid = vid or video_id(page.url) or time.strftime("%H%M%S")
         os.makedirs(folder, exist_ok=True)
         dest = os.path.join(folder, f"0000-00-00_{vid}_video.mp4")
+        hdr = {"User-Agent": REAL_UA, "Referer": "https://www.facebook.com/"}
 
-        def prog(done, total):
-            self.status(f"{label}: {done * 100 // total}%" if total else f"{label}: {done / 1048576:.1f} MB")
-        stream_download(src, dest, {"User-Agent": REAL_UA, "Referer": "https://www.facebook.com/"}, prog, self.stop)
+        def prog_for(tag):
+            def prog(done, total):
+                self.status(f"{label}{tag}: {done * 100 // total}%" if total else f"{label}{tag}: {done / 1048576:.1f} MB")
+            return prog
+        if src.get("single"):
+            stream_download(src["single"], dest, hdr, prog_for(""), self.stop)
+            return dest
+        ff = find_ffmpeg()
+        if not src.get("audio") or not ff:
+            if src.get("audio") and not ff:
+                self.log("  (chưa có ffmpeg -> chỉ tải được phần hình, không có tiếng)")
+            stream_download(src["video"], dest, hdr, prog_for(" (hình)"), self.stop)
+            return dest
+        vtmp, atmp = dest + ".v.mp4", dest + ".a.m4a"
+        try:
+            stream_download(src["video"], vtmp, hdr, prog_for(" (hình)"), self.stop)
+            stream_download(src["audio"], atmp, hdr, prog_for(" (tiếng)"), self.stop)
+            self.status(f"{label}: đang ghép hình + tiếng...")
+            flags = 0x08000000 if os.name == "nt" else 0
+            r = subprocess.run([ff, "-y", "-loglevel", "error", "-i", vtmp, "-i", atmp, "-c", "copy",
+                                "-map", "0:v:0", "-map", "1:a:0", dest], capture_output=True, creationflags=flags)
+            if r.returncode != 0 or not os.path.isfile(dest):
+                os.replace(vtmp, dest)              # ghép lỗi -> giữ phần hình
+                self.log("  (ghép tiếng lỗi -> lưu phần hình)")
+        finally:
+            for t in (vtmp, atmp):
+                try:
+                    os.remove(t)
+                except Exception:
+                    pass
         return dest
 
     def download_video(self, url, folder, label="Video"):
@@ -917,11 +1029,11 @@ class Worker:
             return True
         err = None
         if yt_dlp is not None:
-            for attempt in range(2):
+            for try_url in video_url_variants(url)[:3]:
                 if self.stop.is_set():
                     return False
                 try:
-                    path = self.ytdlp_download(url, folder, label)
+                    path = self.ytdlp_download(try_url, folder, label)
                     if path:
                         self.log(f"  {label}: ✓ {os.path.basename(path)}")
                         self.q.put(("saved", 1))
